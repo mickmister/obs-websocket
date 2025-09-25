@@ -18,6 +18,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #include <queue>
 #include <condition_variable>
+#include <atomic>
 #include <util/profiler.hpp>
 
 #include "RequestBatchHandler.h"
@@ -47,11 +48,14 @@ struct SerialFrameBatch {
 struct ParallelBatchResults {
 	RequestHandler &requestHandler;
 	std::vector<RequestResult> results;
+	std::atomic<size_t> completedCount{0};
 
 	std::mutex conditionMutex;
 	std::condition_variable condition;
 
-	ParallelBatchResults(RequestHandler &requestHandler) : requestHandler(requestHandler) {}
+	ParallelBatchResults(RequestHandler &requestHandler, size_t requestCount) : requestHandler(requestHandler) {
+		results.resize(requestCount);
+	}
 };
 
 // `{"inputName": "inputNameVariable"}` is essentially `inputName = inputNameVariable`
@@ -203,27 +207,28 @@ RequestBatchHandler::ProcessRequestBatch(QThreadPool &threadPool, SessionPtr ses
 
 		return serialFrameBatch.results;
 	} else if (executionType == RequestBatchExecutionType::Parallel) {
-		ParallelBatchResults parallelResults(requestHandler);
+		size_t requestCount = requests.size();
+		ParallelBatchResults parallelResults(requestHandler, requestCount);
 
 		// Acquire the lock early to prevent the batch from finishing before we're ready
 		std::unique_lock<std::mutex> lock(parallelResults.conditionMutex);
 
 		// Submit each request as a task to the thread pool to be processed ASAP
-		for (auto &request : requests) {
-			threadPool.start(Utils::Compat::CreateFunctionRunnable([&parallelResults, &request]() {
-				RequestResult requestResult = parallelResults.requestHandler.ProcessRequest(request);
+		for (size_t i = 0; i < requests.size(); ++i) {
+			threadPool.start(Utils::Compat::CreateFunctionRunnable([&parallelResults, &requests, i]() {
+				RequestResult requestResult = parallelResults.requestHandler.ProcessRequest(requests[i]);
 
 				std::unique_lock<std::mutex> lock(parallelResults.conditionMutex);
-				parallelResults.results.push_back(requestResult);
+				parallelResults.results[i] = requestResult;
+				parallelResults.completedCount++;
 				lock.unlock();
 				parallelResults.condition.notify_one();
 			}));
 		}
 
 		// Wait for the last request to finish processing
-		size_t requestCount = requests.size();
 		parallelResults.condition.wait(lock, [&parallelResults, requestCount] {
-			return parallelResults.results.size() == requestCount;
+			return parallelResults.completedCount.load() == requestCount;
 		});
 
 		return parallelResults.results;
